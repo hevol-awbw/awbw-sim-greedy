@@ -12,9 +12,12 @@
 //! The arena gives a bot no memory between decisions and no randomness, so the Python bot's per-turn state is worked
 //! out again on every call and its random choices come from a hash of the position. Damage is estimated from the
 //! damage chart, HP and terrain (no CO modifiers: the bot does not see the COs) with average luck.
+//!
+//! In a team game, teammates are allies: their units and properties count as friendly, never as targets or goals.
+//! Without teams (1v1, free-for-all, or a host that doesn't send them) every other player is an enemy, as before.
 #[allow(dead_code)]
 mod tables;
-use arena_bot::{Building, Legal, Unit, ATTACK, CAPTURE, END_TURN, KIND_BUILD, KIND_MOVE, KIND_POWER, WAIT};
+use arena_bot::{Building, Game, Legal, Unit, ATTACK, CAPTURE, END_TURN, KIND_BUILD, KIND_MOVE, KIND_POWER, WAIT};
 use tables::*;
 
 fn prio(kind: u8) -> f64 {
@@ -38,15 +41,38 @@ fn hash(a: u64, b: u64, c: u64, d: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// Each player's team, from the arena's GAME answer: the last byte of each player's record, the same number for allies.
+fn teams(game: &[u8]) -> Vec<(u32, u8)> {
+    let n = game.get(12..16).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    game.get(16..16 + n * 16).unwrap_or(&[]).chunks_exact(16).map(|r| (u32::from_le_bytes([r[0], r[1], r[2], r[3]]), r[15])).collect()
+}
+
+/// Whether players `a` and `b` are on the same side (a player is its own ally). Every player on the same team means no
+/// team information (a host from before teams sends 0 for everyone), so then it's only `a == b`.
+fn allied(teams: &[(u32, u8)], a: u32, b: u32) -> bool {
+    if a == b {
+        return true;
+    }
+    if teams.windows(2).all(|t| t[0].1 == t[1].1) {
+        return false;
+    }
+    let team = |id: u32| teams.iter().find(|t| t.0 == id).map(|t| t.1);
+    matches!((team(a), team(b)), (Some(x), Some(y)) if x == y)
+}
+
 struct Board {
     w: i32,
     h: i32,
     kind: Vec<u8>,
     owner: Vec<u32>,
     units: Vec<Unit>,
+    teams: Vec<(u32, u8)>,
 }
 
 impl Board {
+    fn allied(&self, a: u32, b: u32) -> bool {
+        allied(&self.teams, a, b)
+    }
     fn idx(&self, x: i32, y: i32) -> usize {
         (y * self.w + x) as usize
     }
@@ -153,11 +179,11 @@ fn capture_goal(bd: &Board, u: &Unit, me: u32, enemy: &[u32], claimed: &[(i32, i
     for b in blds {
         let (x, y) = (b.x as i32, b.y as i32);
         let k = bd.kind_at(x, y);
-        if k == 255 || !CAPTURABLE[k as usize] || b.owner == me || claimed.contains(&(x, y)) {
+        if k == 255 || !CAPTURABLE[k as usize] || bd.allied(b.owner, me) || claimed.contains(&(x, y)) {
             continue;
         }
         if let Some(o) = bd.unit_at(x, y) {
-            if o.owner == me && o.id != u.id {
+            if bd.allied(o.owner, me) && o.id != u.id {
                 continue;
             }
         }
@@ -171,23 +197,46 @@ fn capture_goal(bd: &Board, u: &Unit, me: u32, enemy: &[u32], claimed: &[(i32, i
     best
 }
 
+/// What the bot reads from the arena for one decision.
+struct Inputs {
+    legal: Vec<Legal>,
+    game: Game,
+    teams: Vec<(u32, u8)>,
+    terrain: Vec<u16>,
+    buildings: Vec<Building>,
+    units: Vec<Unit>,
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn pick(seat: u32) -> i32 {
     let legal = arena_bot::legal();
     if legal.is_empty() {
         return END_TURN;
     }
-    let g = arena_bot::game();
+    decide(seat, Inputs {
+        legal,
+        game: arena_bot::game(),
+        teams: teams(&arena_bot::raw(3, 0)),
+        terrain: arena_bot::terrain(),
+        buildings: arena_bot::buildings(),
+        units: arena_bot::units(),
+    })
+}
+
+fn decide(seat: u32, inputs: Inputs) -> i32 {
+    let Inputs { legal, game: g, teams, terrain: terr, buildings: blds, units } = inputs;
+    if legal.is_empty() {
+        return END_TURN;
+    }
     let me = seat;
-    let enemy: Vec<u32> = g.players.iter().filter(|p| p.id != me && !p.eliminated).map(|p| p.id).collect();
+    let enemy: Vec<u32> = g.players.iter().filter(|p| !allied(&teams, p.id, me) && !p.eliminated).map(|p| p.id).collect();
     let (w, h) = (g.width as i32, g.height as i32);
-    let terr = arena_bot::terrain();
     let kind: Vec<u8> = terr.iter().map(|&t| if (t as usize) < 256 { TERRAIN_KIND[t as usize] } else { 255 }).collect();
-    let blds = arena_bot::buildings();
     let mut owner = vec![0u32; (w * h) as usize];
     for b in &blds {
         owner[(b.y as i32 * w + b.x as i32) as usize] = b.owner;
     }
-    let bd = Board { w, h, kind, owner, units: arena_bot::units() };
+    let bd = Board { w, h, kind, owner, units, teams };
     let my_player = g.players.iter().find(|p| p.id == me);
 
     // CO powers: the super power when it can, else the CO power.
@@ -203,7 +252,7 @@ fn pick(seat: u32) -> i32 {
     let mut order: Vec<&Unit> = bd.units.iter().filter(|u| u.owner == me && u.flags & 2 == 0).collect();
     order.sort_by_key(|u| (class(u.unit_type), u.id));
     let enemy_goals: Vec<(i32, i32)> = {
-        let mut v: Vec<(i32, i32)> = bd.units.iter().filter(|e| e.owner != me && e.flags & 2 == 0).map(|e| (e.x as i32, e.y as i32)).collect();
+        let mut v: Vec<(i32, i32)> = bd.units.iter().filter(|e| !bd.allied(e.owner, me) && e.flags & 2 == 0).map(|e| (e.x as i32, e.y as i32)).collect();
         v.extend(blds.iter().filter(|b| enemy.contains(&b.owner) && bd.kind_at(b.x as i32, b.y as i32) == TK_HQ).map(|b| (b.x as i32, b.y as i32)));
         v.sort();
         v.dedup();
@@ -247,7 +296,7 @@ fn pick(seat: u32) -> i32 {
                     if k != 255 {
                         s += 2.0 * STARS[k as usize] as f64;
                     }
-                    if (k == TK_BASE || k == TK_AIRPORT || k == TK_PORT) && bd.owner[bd.idx(to.0, to.1)] == me {
+                    if (k == TK_BASE || k == TK_AIRPORT || k == TK_PORT) && bd.allied(bd.owner[bd.idx(to.0, to.1)], me) {
                         s -= 40.0;
                     }
                     // the Python bot breaks ties at random; here a hash of the position
@@ -282,7 +331,7 @@ fn pick(seat: u32) -> i32 {
         let k = bd.kind_at(t.0 as i32, t.1 as i32);
         if k == TK_BASE {
             let foot = bd.units.iter().filter(|u| u.owner == me && IS_FOOT[u.unit_type as usize]).count();
-            let uncaptured = blds.iter().filter(|b| b.owner != me && {
+            let uncaptured = blds.iter().filter(|b| !bd.allied(b.owner, me) && {
                 let k = bd.kind_at(b.x as i32, b.y as i32);
                 k != 255 && CAPTURABLE[k as usize]
             }).count();
@@ -318,4 +367,8 @@ fn pick(seat: u32) -> i32 {
     }
     END_TURN
 }
+#[cfg(target_arch = "wasm32")]
 arena_bot::bot!(pick);
+
+#[cfg(test)]
+mod tests;
